@@ -21,7 +21,7 @@ A native **iOS (SwiftUI)** offline Japanese–Burmese dictionary app built for i
 ## 📱 Install on Your iPhone from Your Mac
 
 ### Option A — 1-Command Terminal Install (Fastest)
-With your iPhone unlocked and plugged into your Mac, run:
+With your iPhone (**`aaaa`**) unlocked and plugged into your Mac, run:
 
 ```bash
 git clone https://github.com/hlaingbwaraung/JapaneseBurmeseDictionary.git
@@ -29,7 +29,7 @@ cd JapaneseBurmeseDictionary
 ./install_to_iphone.sh
 ```
 
-The script automatically detects your plugged-in iPhone, reads your Xcode Apple ID Team, assigns a unique personal Bundle Identifier, builds the app, and installs & launches it directly onto your iPhone! *(If Xcode hasn't been signed into your Apple ID yet, it opens the project in Xcode with instructions.)*
+By default, `./install_to_iphone.sh` targets the iPhone named **`aaaa`** (or pass another device name like `./install_to_iphone.sh "My iPhone"`, or `TARGET_DEVICE="" ./install_to_iphone.sh` to auto-detect any connected iPhone). It reads your Xcode Apple ID Team, assigns a unique personal Bundle Identifier, builds the app, and installs & launches it directly onto your iPhone. *(If Xcode hasn't been signed into your Apple ID yet, it opens the project in Xcode with instructions.)*
 
 ### Option B — Install via Xcode GUI
 1. **Clone & open on your Mac**:
