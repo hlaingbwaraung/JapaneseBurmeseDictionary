@@ -2,11 +2,15 @@
 set -euo pipefail
 
 # One-step Mac -> iPhone installer for JapaneseBurmeseDictionary
-# Usage on macOS (with iPhone plugged in via USB):
+# Default target iPhone: "aaaa" (override via: ./install_to_iphone.sh "Other iPhone" or TARGET_DEVICE="")
+# Usage on macOS (with your iPhone plugged in via USB or paired over Wi-Fi):
 #   ./install_to_iphone.sh
+#   ./install_to_iphone.sh "aaaa"
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$ROOT_DIR"
+
+TARGET_DEVICE="${1:-${TARGET_DEVICE:-aaaa}}"
 
 echo "========================================================"
 echo " 🇯🇵 ⇄ 🇲🇲 Japanese–Burmese Dictionary — iPhone Installer"
@@ -24,12 +28,22 @@ if ! command -v xcodebuild >/dev/null 2>&1; then
   exit 1
 fi
 
-echo "🔍 Looking for your plugged-in iPhone..."
+if [[ -n "$TARGET_DEVICE" ]]; then
+  echo "🔍 Looking for iPhone named \"$TARGET_DEVICE\"..."
+else
+  echo "🔍 Looking for any connected iPhone..."
+fi
 
-DEVICE_INFO="$(/usr/bin/python3 - <<'PY'
+DETECT_OUTPUT="$(TARGET_DEVICE="$TARGET_DEVICE" /usr/bin/python3 - <<'PY'
 import json, os, re, subprocess, tempfile
 
-# 1. Try Xcode 15/16+ CoreDevice (devicectl)
+target = os.environ.get("TARGET_DEVICE", "").strip()
+target_lower = target.lower()
+
+candidates = []
+all_seen = []
+
+# 1. Xcode 15/16+ CoreDevice (devicectl)
 tmp = tempfile.NamedTemporaryFile(suffix=".json", delete=False)
 tmp.close()
 try:
@@ -45,17 +59,32 @@ try:
             conn = d.get("connectionProperties", {})
             dev_props = d.get("deviceProperties", {})
             if hw.get("platform") == "iOS" and hw.get("reality") == "physical":
-                state = conn.get("tunnelState", "")
+                name = (dev_props.get("name") or "iPhone").strip()
+                udid = (hw.get("udid") or "").strip()
+                core_id = (d.get("identifier") or udid).strip()
                 pairing = conn.get("pairingState", "")
                 transport = conn.get("transportType", "")
-                if pairing == "paired" and (transport in ("wired", "localNetwork") or state in ("connected", "available", "unavailable")):
-                    udid = hw.get("udid") or d.get("identifier", "")
-                    name = dev_props.get("name", "iPhone")
-                    if udid:
-                        print(f"{udid}\t{name}\tdevicectl")
-                        raise SystemExit(0)
-except SystemExit:
-    raise
+                tunnel = conn.get("tunnelState", "")
+                all_seen.append((name, udid or core_id, pairing, transport, tunnel, "devicectl"))
+
+                if not (udid or core_id):
+                    continue
+                if pairing == "paired":
+                    # Higher priority for wired & connected devices
+                    conn_score = 0
+                    if transport == "wired":
+                        conn_score += 20
+                    elif transport == "localNetwork":
+                        conn_score += 10
+                    if tunnel in ("connected", "available"):
+                        conn_score += 10
+                    candidates.append({
+                        "udid": udid or core_id,
+                        "core_id": core_id or udid,
+                        "name": name,
+                        "mode": "devicectl",
+                        "conn_score": conn_score,
+                    })
 except Exception:
     pass
 finally:
@@ -64,49 +93,103 @@ finally:
     except OSError:
         pass
 
-# 2. Fallback to xctrace (supports iOS 16 and wired devices)
-try:
-    out = subprocess.check_output(["xcrun", "xctrace", "list", "devices"], stderr=subprocess.STDOUT, text=True, timeout=15)
-    in_devices = False
-    for line in out.splitlines():
-        s = line.strip()
-        if s == "== Devices ==":
-            in_devices = True
-            continue
-        if s.startswith("==") and s != "== Devices ==":
-            in_devices = False
-            continue
-        if in_devices and s:
-            # Skip Mac entries
-            if "Mac" in s and "iPhone" not in s and "iPad" not in s:
+# 2. Fallback to xctrace (covers iOS 16 / older Xcode / wired USB devices)
+if not candidates or (target_lower and not any(c["name"].lower() == target_lower for c in candidates)):
+    try:
+        out = subprocess.check_output(
+            ["xcrun", "xctrace", "list", "devices"],
+            stderr=subprocess.STDOUT, text=True, timeout=15
+        )
+        in_devices = False
+        for line in out.splitlines():
+            s = line.strip()
+            if s == "== Devices ==":
+                in_devices = True
                 continue
-            m = re.match(r"^(.+?)\s+\([0-9.]+\)\s+\(([0-9A-Fa-f-]+)\)$", s)
-            if m:
-                print(f"{m.group(2)}\t{m.group(1)}\txctrace")
-                raise SystemExit(0)
-except SystemExit:
-    raise
-except Exception:
-    pass
+            if s.startswith("==") and s != "== Devices ==":
+                in_devices = False
+                continue
+            if not in_devices or not s:
+                continue
+            # Match: "<Device Name> (<OS Version>) (<UDID>)"
+            m = re.match(r"^(.+?)\s+\(([0-9.]+)\)\s+\(([0-9A-Fa-f-]+)\)$", s)
+            if not m:
+                continue
+            name, _, udid = m.group(1).strip(), m.group(2), m.group(3).strip()
+            # Skip macOS host entries unless explicitly requested by name
+            if ("Mac" in name and "iPhone" not in name and "iPad" not in name) and name.lower() != target_lower:
+                continue
+            if not any(seen[1] == udid for seen in all_seen):
+                all_seen.append((name, udid, "paired", "wired", "available", "xctrace"))
+            if not any(c["udid"] == udid for c in candidates):
+                candidates.append({
+                    "udid": udid,
+                    "core_id": udid,
+                    "name": name,
+                    "mode": "xctrace",
+                    "conn_score": 5,
+                })
+    except Exception:
+        pass
+
+selected = None
+if target_lower:
+    exact = [c for c in candidates if c["name"].lower() == target_lower]
+    if exact:
+        selected = sorted(exact, key=lambda c: c["conn_score"], reverse=True)[0]
+    else:
+        partial = [c for c in candidates if target_lower in c["name"].lower()]
+        if partial:
+            selected = sorted(partial, key=lambda c: c["conn_score"], reverse=True)[0]
+else:
+    if candidates:
+        selected = sorted(candidates, key=lambda c: c["conn_score"], reverse=True)[0]
+
+if selected:
+    print(f"MATCH\t{selected['udid']}\t{selected['core_id']}\t{selected['name']}\t{selected['mode']}")
+else:
+    for item in all_seen:
+        print(f"SEEN\t{item[0]}\t{item[1]}\t{item[2]}\t{item[3]}\t{item[4]}")
 PY
 )"
 
-if [[ -z "$DEVICE_INFO" ]]; then
-  echo "⚠️  Could not auto-detect a paired iPhone over USB."
-  echo "   Make sure:"
-  echo "   1. Your iPhone is plugged into your Mac and unlocked."
-  echo "   2. You tapped 'Trust This Computer' on your iPhone."
-  echo "   3. On iOS 16+, Settings → Privacy & Security → Developer Mode is ON."
+MATCH_LINE="$(printf '%s\n' "$DETECT_OUTPUT" | grep '^MATCH	' | head -n 1 || true)"
+
+if [[ -z "$MATCH_LINE" ]]; then
+  if [[ -n "$TARGET_DEVICE" ]]; then
+    echo "⚠️  Could not find a paired iPhone named \"$TARGET_DEVICE\"."
+  else
+    echo "⚠️  Could not auto-detect a paired iPhone."
+  fi
+
+  SEEN_LINES="$(printf '%s\n' "$DETECT_OUTPUT" | grep '^SEEN	' || true)"
+  if [[ -n "$SEEN_LINES" ]]; then
+    echo ""
+    echo "📱 iOS devices currently visible to Xcode:"
+    while IFS=$'\t' read -r _ s_name s_id s_pair s_trans s_tunnel; do
+      echo "   • $s_name  (ID: $s_id | pairing: $s_pair | transport: $s_trans | tunnel: $s_tunnel)"
+    done <<< "$SEEN_LINES"
+    echo ""
+    echo "   Tip: If your phone is listed above under a different name, run:"
+    echo "        ./install_to_iphone.sh \"<Exact Device Name>\""
+  fi
+
   echo ""
-  echo "👉 Opening Xcode now so you can select your iPhone and press Cmd + R..."
+  echo "   Checklist for \"$TARGET_DEVICE\":"
+  echo "   1. Plug \"$TARGET_DEVICE\" into your Mac with USB and unlock its screen."
+  echo "   2. Tap 'Trust This Computer' on the iPhone if prompted."
+  echo "   3. Ensure Settings → Privacy & Security → Developer Mode is ON (iOS 16+)."
+  echo ""
+  echo "👉 Opening Xcode now so you can select \"$TARGET_DEVICE\" and press Cmd + R..."
   open "$ROOT_DIR/JapaneseBurmeseDictionary.xcodeproj"
   exit 1
 fi
 
-DEVICE_UDID="$(printf '%s' "$DEVICE_INFO" | cut -f1)"
-DEVICE_NAME="$(printf '%s' "$DEVICE_INFO" | cut -f2)"
-DEVICE_MODE="$(printf '%s' "$DEVICE_INFO" | cut -f3)"
-echo "✅ Found iPhone: $DEVICE_NAME ($DEVICE_UDID)"
+DEVICE_UDID="$(printf '%s' "$MATCH_LINE" | cut -f2)"
+DEVICE_COREDEVICE_ID="$(printf '%s' "$MATCH_LINE" | cut -f3)"
+DEVICE_NAME="$(printf '%s' "$MATCH_LINE" | cut -f4)"
+DEVICE_MODE="$(printf '%s' "$MATCH_LINE" | cut -f5)"
+echo "✅ Found target iPhone: $DEVICE_NAME (UDID: $DEVICE_UDID)"
 
 # Detect Apple Development Team ID from Xcode preferences (or TEAM_ID env var)
 TEAM_ID="${TEAM_ID:-}"
@@ -153,7 +236,7 @@ DERIVED_DATA="$ROOT_DIR/build/DerivedData"
 
 echo "✅ Using Apple Team ID: $TEAM_ID"
 echo "📦 Bundle Identifier:   $BUNDLE_ID"
-echo "🔨 Building native SwiftUI app for $DEVICE_NAME..."
+echo "🔨 Building native SwiftUI app for \"$DEVICE_NAME\"..."
 
 if ! xcodebuild \
   -project "$ROOT_DIR/JapaneseBurmeseDictionary.xcodeproj" \
@@ -168,7 +251,7 @@ if ! xcodebuild \
   build; then
   echo ""
   echo "⚠️  CLI build/signing needed interactive Xcode confirmation."
-  echo "👉 Opening project in Xcode — select your Team in 'Signing & Capabilities' and press Cmd + R!"
+  echo "👉 Opening project in Xcode — select your Team in 'Signing & Capabilities', choose '$DEVICE_NAME', and press Cmd + R!"
   open "$ROOT_DIR/JapaneseBurmeseDictionary.xcodeproj"
   exit 1
 fi
@@ -176,15 +259,15 @@ fi
 APP_PATH="$DERIVED_DATA/Build/Products/Debug-iphoneos/JapaneseBurmeseDictionary.app"
 
 if [[ "$DEVICE_MODE" == "devicectl" ]]; then
-  echo "📲 Installing JapaneseBurmeseDictionary onto $DEVICE_NAME..."
-  xcrun devicectl device install app --device "$DEVICE_UDID" "$APP_PATH"
-  echo "🚀 Launching app on $DEVICE_NAME..."
-  xcrun devicectl device process launch --device "$DEVICE_UDID" "$BUNDLE_ID" || true
+  echo "📲 Installing JapaneseBurmeseDictionary onto \"$DEVICE_NAME\"..."
+  xcrun devicectl device install app --device "$DEVICE_COREDEVICE_ID" "$APP_PATH"
+  echo "🚀 Launching app on \"$DEVICE_NAME\"..."
+  xcrun devicectl device process launch --device "$DEVICE_COREDEVICE_ID" "$BUNDLE_ID" || true
   echo ""
-  echo "🎉 Installed! Look at your iPhone!"
+  echo "🎉 Installed on \"$DEVICE_NAME\"! Look at your iPhone!"
   echo "   (If iOS shows 'Untrusted Developer' on first run: open iPhone Settings → General → VPN & Device Management → Trust your Apple ID.)"
 else
   echo "✅ Build succeeded at: $APP_PATH"
-  echo "👉 Opening Xcode — press Cmd + R to finish installing onto $DEVICE_NAME!"
+  echo "👉 Opening Xcode — select '$DEVICE_NAME' and press Cmd + R to finish installing!"
   open "$ROOT_DIR/JapaneseBurmeseDictionary.xcodeproj"
 fi
